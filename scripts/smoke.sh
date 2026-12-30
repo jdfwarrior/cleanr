@@ -11,7 +11,7 @@ printf 'country\n' > "$tmp/words.txt"
 # No installed helpers should be reachable by name.
 PATH=/usr/bin:/bin dist/cleanr --words "$tmp/words.txt" --dry-run "$tmp/speech.mp4" > "$tmp/times"
 grep -Eq '^[0-9]+:[0-9]+:[0-9]+' "$tmp/times" || { echo "No word times for 'country'" >&2; exit 1; }
-PATH=/usr/bin:/bin dist/cleanr --words "$tmp/words.txt" "$tmp/speech.mp4"
+PATH=/usr/bin:/bin dist/cleanr --thorough --words "$tmp/words.txt" "$tmp/speech.mp4"
 output="$tmp/speech {edition-Clean}.mp4"
 test -s "$output"
 ffmpeg -v error -i "$output" -af silencedetect=noise=-60dB:d=0.25,ametadata=print:file=- \

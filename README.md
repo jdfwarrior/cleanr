@@ -26,12 +26,14 @@ Put options before the movie path. Previewing runs speech recognition and prints
 
 ```sh
 cleanr --dry-run "/Movies/Example (2025).mkv"
+cleanr --thorough "/Movies/Example (2025).mkv"
 cleanr --padding 300 --audio 1 "/Movies/Example (2025).mkv"
 ```
 
 | Option | Behavior |
 | --- | --- |
 | `--dry-run` | Print each interval as start and end times. |
+| `--thorough` | Combine the full mix, an isolated front-center channel when present, and a second full mix with shifted transcription windows. |
 | `--padding MS` | Add time before and after each match. Default 200 ms, range 0–5000. |
 | `--audio N` | Choose the zero-based audio track. The first audio track is 0. |
 | `--words FILE` | Replace the defaults with a UTF-8 text file, one word or phrase per line. |
@@ -46,6 +48,12 @@ cleanr --words my-words.txt "/Movies/Example (2025).mp4"
 ```
 
 Matching uses whole words, ignores case, and treats hyphens as separators. Most apostrophes are ignored, with “he’ll” kept distinct from “hell.” Include spelling variants explicitly. A phrase can span gaps of up to one second between words. Lines can include comments beginning with `#`.
+
+### Thorough mode
+
+By default, Cleanr scans the full mix once. With `--thorough`, it also listens to the front-center channel on tracks such as 5.1 and 7.1, where dialogue may be clearer. It skips that pass on stereo, mono, and tracks without a known front-center channel. The final pass scans the full mix with a shorter first window and two seconds of overlap between windows so dialogue near a cut gets different context.
+
+Cleanr matches each transcript independently and mutes anything flagged by any pass. Overlapping intervals merge before a single render. The extra passes take longer and can introduce false positives. Preview the combined intervals with `cleanr --thorough --dry-run "Movie.mp4"`.
 
 ## What changes in the movie?
 

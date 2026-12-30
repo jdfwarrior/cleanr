@@ -34,6 +34,7 @@ func main() {
 func run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("cleanr", flag.ContinueOnError)
 	dry := flags.Bool("dry-run", false, "show mute intervals without writing a movie")
+	thorough := flags.Bool("thorough", false, "rescan with shifted boundaries and the front-center channel when available")
 	path := flags.String("words", "", "replace the built-in list with a text file")
 	pad := flags.Int64("padding", 200, "milliseconds to mute on either side of each match (0–5000)")
 	audio := flags.Int("audio", -1, "zero-based audio track index (default prefers English)")
@@ -104,13 +105,12 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "Scanning audio track %d with Cohere Transcribe 2 Nano…\n", track)
-	words, err := app.scan(ctx, src, track)
+	fmt.Fprintf(os.Stderr, "Scanning audio track %d with Cohere Transcribe 2 Nano…\n", track.index)
+	windows, err := app.analyze(ctx, src, track, list, *pad, *thorough)
 	if err != nil {
 		return err
 	}
-	windows := list.matches(words, *pad)
-	fmt.Fprintf(os.Stderr, "%d timed words, %d mute intervals\n", len(words), len(windows))
+	fmt.Fprintf(os.Stderr, "%d mute intervals\n", len(windows))
 	if *dry {
 		for _, w := range windows {
 			fmt.Printf("%s – %s\n", timestamp(w.start), timestamp(w.end))
@@ -118,7 +118,7 @@ func run(ctx context.Context, args []string) error {
 		return nil
 	}
 	fmt.Fprintln(os.Stderr, "Writing clean copy…")
-	if err = app.render(ctx, src, dst, track, windows); err != nil {
+	if err = app.render(ctx, src, dst, track.index, windows); err != nil {
 		return err
 	}
 	fmt.Println(dst)

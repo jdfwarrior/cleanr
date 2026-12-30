@@ -58,7 +58,7 @@ func TestMatch(t *testing.T) {
 
 func TestChunks(t *testing.T) {
 	calls := 0
-	got, err := chunks(bytes.NewReader(make([]byte, 220*bytesPerMS)), 100, 20, func(audio []byte) ([]word, error) {
+	got, err := chunks(bytes.NewReader(make([]byte, 220*bytesPerMS)), 100, 20, false, func(audio []byte) ([]word, error) {
 		calls++
 		if len(audio) != 120*bytesPerMS {
 			t.Fatal(len(audio))
@@ -69,7 +69,7 @@ func TestChunks(t *testing.T) {
 		t.Fatal(got, calls, err)
 	}
 	failure := errors.New("failed")
-	_, err = chunks(bytes.NewReader(make([]byte, 150*bytesPerMS)), 100, 20, func([]byte) ([]word, error) { return nil, failure })
+	_, err = chunks(bytes.NewReader(make([]byte, 150*bytesPerMS)), 100, 20, false, func([]byte) ([]word, error) { return nil, failure })
 	if !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
@@ -130,11 +130,12 @@ printf '1050\t1450\tHell!\n'
 		t.Fatal(err)
 	}
 	p := pipeline{"ffmpeg", "ffprobe", helper, filepath.Join(dir, "pcm")}
-	idx, err := p.probe(ctx, src, -1)
+	track, err := p.probe(ctx, src, -1)
+	idx := track.index
 	if err != nil || idx != 1 {
 		t.Fatal(idx, err)
 	}
-	words, err := p.scan(ctx, src, idx)
+	words, err := p.scan(ctx, src, idx, downmix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,5 +193,116 @@ func checkSound(t *testing.T, pcm []byte, ms int, want bool) {
 	}
 	if want && peak < 0.01 || !want && peak > 0.0001 {
 		t.Errorf("at %d ms, peak %g, want audible = %v", ms, peak, want)
+	}
+}
+
+func TestShiftedChunks(t *testing.T) {
+	// Each millisecond has a unique marker. Verify both audio alignment and
+	// ownership of a word exactly at the midpoint of each overlap.
+	input := make([]byte, 230*bytesPerMS)
+	for i := range input {
+		input[i] = byte(i / bytesPerMS)
+	}
+	var starts, lengths []int
+	got, err := chunks(bytes.NewReader(input), 100, 20, true, func(audio []byte) ([]word, error) {
+		start := int(audio[0])
+		starts = append(starts, start)
+		lengths = append(lengths, len(audio)/bytesPerMS)
+		if !bytes.Equal(audio, input[start*bytesPerMS:start*bytesPerMS+len(audio)]) {
+			t.Fatal("audio changed")
+		}
+		var result []word
+		for _, pos := range []int{5, 60, 160, 225} {
+			if local := pos - start; local >= 1 && local < len(audio)/bytesPerMS {
+				result = append(result, word{span{int64(local - 1), int64(local + 1)}, "test"})
+			}
+		}
+		return result, nil
+	})
+	if err != nil || !reflect.DeepEqual(starts, []int{0, 50, 150}) || !reflect.DeepEqual(lengths, []int{70, 120, 80}) {
+		t.Fatal(starts, lengths, err)
+	}
+	want := []word{{span{4, 6}, "test"}, {span{59, 61}, "test"}, {span{159, 161}, "test"}, {span{224, 226}, "test"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal(got)
+	}
+}
+
+func TestThorough(t *testing.T) {
+	for _, tool := range []string{"ffprobe", "ffmpeg"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
+		}
+	}
+	ctx := context.Background()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "surround.wav")
+	// Only the left speaker has audio. Isolating the center must yield silence.
+	ff(t, "-f", "lavfi", "-i", "sine=sample_rate=16000:duration=6", "-af", "pan=5.1|FL=c0", src)
+	helper := filepath.Join(dir, "recognize")
+	if err := os.WriteFile(helper, []byte(`#!/bin/sh
+n=1
+while test -f "$1.$n"; do n=$((n+1)); done
+cat > "$1.$n"
+case "$n" in
+  1) printf '100\t250\tHell\n400\t500\tstay\n' ;;
+  2) printf '550\t620\tcalm\n1200\t1500\tDamn!\n' ;;
+  3) printf '90\t240\thell\n' ;;
+  4) printf '2000\t2200\tdamn\n' ;;
+  *) exit 1 ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := pipeline{"ffmpeg", "ffprobe", helper, filepath.Join(dir, "pcm")}
+	track, err := p.probe(ctx, src, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		layout   string
+		channels int
+		want     bool
+	}{
+		{"mono", 1, false}, {"stereo", 2, false}, {"2.1", 3, false},
+		{"3.0(back)", 3, false}, {"quad", 4, false}, {"5.1(side)", 6, true},
+		{"7.1", 8, true}, {"", 6, false}, {"3.0", 3, true},
+	} {
+		testTrack := selectedTrack{audioTrack: audioTrack{Layout: tc.layout, Channels: tc.channels}}
+		if got, err := p.hasCenter(ctx, testTrack); err != nil || got != tc.want {
+			t.Error(tc.layout, got, err)
+		}
+	}
+	list, err := loadWords("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list["stay"] = [][]string{{"stay", "calm"}}
+	got, err := p.analyze(ctx, src, track, list, 50, true)
+	want := []span{{40, 300}, {1150, 1550}, {3950, 4250}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatal(got, err)
+	}
+	for i, part := range []string{".1", ".2", ".3", ".4"} {
+		pcm, err := os.ReadFile(p.model + part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		length := 6000
+		if i >= 2 {
+			length = 4000
+		}
+		if len(pcm) != length*bytesPerMS {
+			t.Fatalf("window %d has %d bytes", i, len(pcm))
+		}
+		checkSound(t, pcm, 100, i != 1)
+	}
+	p.model = filepath.Join(dir, "single")
+	got, err = p.analyze(ctx, src, track, list, 50, false)
+	if err != nil || !reflect.DeepEqual(got, []span{{50, 300}}) {
+		t.Fatal(got, err)
+	}
+	if _, err := os.Stat(p.model + ".2"); !os.IsNotExist(err) {
+		t.Fatal("default ran additional pass")
 	}
 }
