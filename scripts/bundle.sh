@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+mkdir -p build bundle
+engine=fcdf11ce393741db1bf7a84c9d3b6d74c6684866 # transcribe.cpp 0.6.0
+ffmpeg=9.1
+model=cohere-transcribe-2.0-nano-Q8_0.gguf
+repo=https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf
+jobs=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN || echo 4)}
+
+fetch() {
+    if [[ ! -s "$2" ]]; then
+        curl --fail --location --retry 3 --continue-at - --output "$2.part" "$1"
+        mv "$2.part" "$2"
+    fi
+}
+verify() {
+    printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c -
+}
+
+# Verify the weights against the Git LFS object ID before embedding.
+fetch "$repo/raw/main/$model" build/model.lfs
+hash=$(awk -F: '/^oid sha256:/ {print $2}' build/model.lfs)
+[[ "$hash" =~ ^[a-f0-9]{64}$ ]] || { echo "Missing model SHA-256" >&2; exit 1; }
+fetch "$repo/resolve/main/$model" "bundle/$model"
+verify "$hash" "bundle/$model"
+[[ $(wc -c < "bundle/$model") -eq 527797280 ]] || { echo "Unexpected Q8_0 model size" >&2; exit 1; }
+
+src="$root/build/transcribe.cpp-$engine"
+fetch "https://github.com/handy-computer/transcribe.cpp/archive/$engine.tar.gz" "build/$engine.tar.gz"
+if [[ ! -f "$src/include/transcribe.h" ]]; then
+    tar -xzf "build/$engine.tar.gz" -C build
+fi
+cmake -S native -B build/native -DENGINE_SOURCE="$src" -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native --target recognize --parallel "$jobs"
+cp build/native/recognize bundle/recognize
+
+archive="build/ffmpeg-$ffmpeg.tar.xz"
+fetch "https://ffmpeg.org/releases/ffmpeg-$ffmpeg.tar.xz" "$archive"
+verify 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433 "$archive"
+if [[ ! -f "build/ffmpeg-$ffmpeg/configure" ]]; then
+    tar -xf "$archive" -C build
+fi
+(
+    cd "build/ffmpeg-$ffmpeg"
+    if [[ ! -f ffbuild/config.mak || "$root/scripts/bundle.sh" -nt ffbuild/config.mak ]]; then
+        ./configure --disable-autodetect --disable-shared --enable-static --disable-doc \
+          --disable-debug --disable-ffplay --disable-network --disable-avdevice \
+          --disable-encoders --enable-encoder=aac,pcm_f32le --enable-zlib
+    fi
+    make -j"$jobs" ffmpeg ffprobe
+    cp ffmpeg ffprobe "$root/bundle/"
+)
+if [[ $(uname -s) == Darwin ]]; then
+    for tool in bundle/{ffmpeg,ffprobe,recognize}; do
+        if otool -L "$tool" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+            echo "Unexpected non-system library in $tool" >&2
+            exit 1
+        fi
+        codesign --force --sign - "$tool"
+    done
+fi
+fetch https://www.apache.org/licenses/LICENSE-2.0.txt build/Apache-2.0.txt
+{
+    echo "Cohere Transcribe 2 Nano by Cohere Labs, Q8_0 conversion by Handy Computer."
+    echo "$repo (SHA-256 $hash)"
+    cat build/Apache-2.0.txt
+    echo
+    echo "transcribe.cpp $engine"
+    cat "$src/LICENSE" "$src/THIRD-PARTY-LICENSES.md"
+    echo
+    echo "FFmpeg $ffmpeg, https://ffmpeg.org/. Unmodified LGPL build."
+    cat "build/ffmpeg-$ffmpeg/COPYING.LGPLv2.1"
+} > bundle/NOTICES.txt

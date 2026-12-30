@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+repo=jdfwarrior/cleanr
+[[ $(git branch --show-current) == main && -z $(git status --porcelain) ]] || {
+    echo 'Commit your changes on main before publishing.' >&2
+    exit 1
+}
+git rev-parse --verify HEAD >/dev/null
+gh auth status --hostname github.com
+if ! git remote get-url origin >/dev/null 2>&1; then
+    if gh repo view "$repo" --json name >/dev/null 2>&1; then
+        git remote add origin "https://github.com/$repo.git"
+    else
+        gh repo create "$repo" --public --source=. --remote=origin \
+          --description "Mute profanity in movies locally with Cohere Transcribe 2 Nano."
+    fi
+fi
+case "$(git remote get-url --push origin)" in
+    "https://github.com/$repo"|"https://github.com/$repo.git"|"git@github.com:$repo.git") ;;
+    *) echo "Unexpected origin. Expected github.com/$repo" >&2; exit 1 ;;
+esac
+git push --set-upstream origin main
+gh repo view "$repo" --json url --jq .url

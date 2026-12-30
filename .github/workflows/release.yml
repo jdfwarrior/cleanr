@@ -1,0 +1,76 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version number, e.g. 0.1.0"
+        type: string
+        required: true
+
+concurrency: cleanr-release
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    env:
+      VERSION: ${{ inputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Validate release
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $(uname -m) == arm64 ]]
+          if [[ -f Formula/cleanr.rb ]]; then
+            ruby -rrubygems -e 'exit Gem::Version.new(ARGV[0]) > Gem::Version.new(File.read("Formula/cleanr.rb")[/version "([^"]+)"/, 1])' "$VERSION"
+          fi
+      - run: command -v ffmpeg >/dev/null || brew install ffmpeg
+      - run: make check
+      - run: make smoke VERSION="$VERSION"
+      - run: ./scripts/package.sh "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          retention-days: 2
+          compression-level: 0
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            Formula/cleanr.rb
+            build/ffmpeg-*.tar.xz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Publish binary and update Homebrew tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/cleanr.rb
+          git commit -m "Update Homebrew formula for v$VERSION"
+          git fetch origin main
+          git rebase origin/main
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --generate-notes \
+            dist/*.tar.gz dist/SHA256SUMS build/ffmpeg-*.tar.xz
+          git push origin HEAD:main
