@@ -8,6 +8,15 @@ ffmpeg=9.1
 model=cohere-transcribe-2.0-nano-Q8_0.gguf
 repo=https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf
 jobs=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN || echo 4)}
+native=build/native
+if [[ $(uname -s) == Darwin ]]; then
+    # Metal uses Apple's Objective-C headers. Keep Clang separate from any
+    # existing CMake cache configured with Homebrew GCC.
+    CC=$(xcrun --find clang)
+    CXX=$(xcrun --find clang++)
+    export CC CXX ASM="$CC" OBJC="$CC" OBJCXX="$CXX"
+    native=build/native-appleclang
+fi
 
 fetch() {
     if [[ ! -s "$2" ]]; then
@@ -32,9 +41,9 @@ fetch "https://github.com/handy-computer/transcribe.cpp/archive/$engine.tar.gz" 
 if [[ ! -f "$src/include/transcribe.h" ]]; then
     tar -xzf "build/$engine.tar.gz" -C build
 fi
-cmake -S native -B build/native -DENGINE_SOURCE="$src" -DCMAKE_BUILD_TYPE=Release
-cmake --build build/native --target recognize --parallel "$jobs"
-cp build/native/recognize bundle/recognize
+cmake -S native -B "$native" -DENGINE_SOURCE="$src" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$native" --target recognize --parallel "$jobs"
+cp "$native/recognize" bundle/recognize
 
 archive="build/ffmpeg-$ffmpeg.tar.xz"
 fetch "https://ffmpeg.org/releases/ffmpeg-$ffmpeg.tar.xz" "$archive"
