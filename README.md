@@ -102,3 +102,17 @@ make release VERSION=0.1.0   # push main and start the release workflow
 The [release workflow](.github/workflows/release.yml) runs checks and the real-model smoke test on Apple Silicon. It publishes a versioned archive, SHA-256 checksum, and matching FFmpeg source archive to GitHub Releases. It then commits the generated `Formula/cleanr.rb` to the same repository. The workflow needs permission to push that commit to `main`. No separate tap repository or personal access token is needed for the workflow.
 
 Follow the link printed by the release script. After the workflow finishes, run `git pull --ff-only` to bring the formula commit into your checkout. For subsequent releases, commit your changes and run `make release VERSION=0.1.1` with the next version number.
+
+## Automatic Apple Silicon builds
+
+Every branch or tag push runs checks, builds the standalone executable on macOS 15 ARM64, and tests it with real speech. In [Actions](https://github.com/jdfwarrior/cleanr/actions/workflows/test.yml), open a successful run and download **cleanr-darwin-arm64** within seven days. You can also start a build with **Run workflow**. Pull requests run checks only.
+
+Unzip the artifact, then run these commands from its `dist` directory.
+
+```sh
+shasum -a 256 -c SHA256SUMS
+tar -xzf cleanr-darwin-arm64.tar.gz
+./cleanr --version
+```
+
+The version is `dev-` followed by the first 12 characters of the commit SHA. Use `make release VERSION=0.1.0` with the next version for a permanent GitHub release and Homebrew update.

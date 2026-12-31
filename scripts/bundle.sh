@@ -9,12 +9,17 @@ model=cohere-transcribe-2.0-nano-Q8_0.gguf
 repo=https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf
 jobs=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN || echo 4)}
 native=build/native
+cmake_args=(-DCMAKE_BUILD_TYPE=Release)
 if [[ $(uname -s) == Darwin ]]; then
     # Metal uses Apple's Objective-C headers. Keep Clang separate from any
     # existing CMake cache configured with Homebrew GCC.
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+    export SDKROOT
     CC=$(xcrun --find clang)
     CXX=$(xcrun --find clang++)
     export CC CXX ASM="$CC" OBJC="$CC" OBJCXX="$CXX"
+    export MACOSX_DEPLOYMENT_TARGET=15.0
+    cmake_args+=("-DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET")
     native=build/native-appleclang
 fi
 
@@ -38,10 +43,11 @@ verify "$hash" "bundle/$model"
 
 src="$root/build/transcribe.cpp-$engine"
 fetch "https://github.com/handy-computer/transcribe.cpp/archive/$engine.tar.gz" "build/$engine.tar.gz"
+verify 2549f11a50447b95db742844b0c1f7c9eb4a9fa9408aa23ff800e34aa7a1a8a2 "build/$engine.tar.gz"
 if [[ ! -f "$src/include/transcribe.h" ]]; then
     tar -xzf "build/$engine.tar.gz" -C build
 fi
-cmake -S native -B "$native" -DENGINE_SOURCE="$src" -DCMAKE_BUILD_TYPE=Release
+cmake -S native -B "$native" -DENGINE_SOURCE="$src" "${cmake_args[@]}"
 cmake --build "$native" --target recognize --parallel "$jobs"
 cp "$native/recognize" bundle/recognize
 
@@ -54,7 +60,9 @@ fi
 (
     cd "build/ffmpeg-$ffmpeg"
     if [[ ! -f ffbuild/config.mak || "$root/scripts/bundle.sh" -nt ffbuild/config.mak ]]; then
-        ./configure --disable-autodetect --disable-shared --enable-static --disable-doc \
+        # FFmpeg's configure defaults to gcc on PATH even when CC is exported.
+        ./configure --cc="${CC:-cc}" --host-cc="${CC:-cc}" --cxx="${CXX:-c++}" \
+          --disable-autodetect --disable-shared --enable-static --disable-doc \
           --disable-debug --disable-ffplay --disable-network --disable-avdevice \
           --disable-encoders --enable-encoder=aac,pcm_f32le --enable-zlib
     fi
@@ -70,11 +78,10 @@ if [[ $(uname -s) == Darwin ]]; then
         codesign --force --sign - "$tool"
     done
 fi
-fetch https://www.apache.org/licenses/LICENSE-2.0.txt build/Apache-2.0.txt
 {
     echo "Cohere Transcribe 2 Nano by Cohere Labs, Q8_0 conversion by Handy Computer."
     echo "$repo (SHA-256 $hash)"
-    cat build/Apache-2.0.txt
+    cat "$src/scripts/lib/phonon-LICENSE-Apache-2.0.txt"
     echo
     echo "transcribe.cpp $engine"
     cat "$src/LICENSE" "$src/THIRD-PARTY-LICENSES.md"
