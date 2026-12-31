@@ -101,12 +101,12 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	app := pipeline{filepath.Join(tmp, "ffmpeg"), filepath.Join(tmp, "ffprobe"), filepath.Join(tmp, "recognize"), filepath.Join(tmp, modelName)}
-	track, err := app.probe(ctx, src, *audio)
+	movie, err := app.probe(ctx, src, *audio)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "Scanning audio track %d with Cohere Transcribe 2 Nano…\n", track.index)
-	windows, err := app.analyze(ctx, src, track, list, *pad, *thorough)
+	fmt.Fprintf(os.Stderr, "Scanning audio track %d with Cohere Transcribe 2 Nano…\n", movie.index)
+	windows, err := app.analyze(ctx, src, movie.selectedTrack, list, *pad, *thorough)
 	if err != nil {
 		return err
 	}
@@ -118,7 +118,7 @@ func run(ctx context.Context, args []string) error {
 		return nil
 	}
 	fmt.Fprintln(os.Stderr, "Writing clean copy…")
-	if err = app.render(ctx, src, dst, track.index, windows); err != nil {
+	if err = app.render(ctx, src, dst, movie, windows); err != nil {
 		return err
 	}
 	fmt.Println(dst)

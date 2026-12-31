@@ -60,22 +60,45 @@ type selectedTrack struct {
 	audioTrack
 }
 
-func (p pipeline) probe(ctx context.Context, src string, index int) (selectedTrack, error) {
-	cmd := exec.CommandContext(ctx, p.ffprobe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=channels,channel_layout:stream_tags=language:stream_disposition=default", "-of", "json", src)
+type mediaStream struct {
+	audioTrack
+	Index int
+	Type  string `json:"codec_type"`
+	Codec string `json:"codec_name"`
+	Tag   string `json:"codec_tag_string"`
+}
+
+type movieInfo struct {
+	selectedTrack
+	Streams  []mediaStream
+	Chapters []struct{}
+}
+
+func (p pipeline) probe(ctx context.Context, src string, index int) (movieInfo, error) {
+	const entries = "stream=index,codec_type,codec_name,codec_tag_string,channels,channel_layout:" +
+		"stream_tags=language:stream_disposition=default:chapter=id"
+	cmd := exec.CommandContext(ctx, p.ffprobe, "-v", "error", "-show_entries", entries, "-of", "json", src)
 	cmd.Stderr = os.Stderr
 	data, err := cmd.Output()
 	if err != nil {
-		return selectedTrack{}, fmt.Errorf("probe movie: %w", err)
+		return movieInfo{}, fmt.Errorf("probe movie: %w", err)
 	}
-	var probe struct{ Streams []audioTrack }
+	var probe movieInfo
 	if err = json.Unmarshal(data, &probe); err != nil {
-		return selectedTrack{}, err
+		return movieInfo{}, err
 	}
-	idx, err := chooseTrack(probe.Streams, index)
+	var tracks []audioTrack
+	for _, stream := range probe.Streams {
+		if stream.Type == "audio" {
+			tracks = append(tracks, stream.audioTrack)
+		}
+	}
+	idx, err := chooseTrack(tracks, index)
 	if err != nil {
-		return selectedTrack{}, err
+		return movieInfo{}, err
 	}
-	return selectedTrack{idx, probe.Streams[idx]}, nil
+	probe.selectedTrack = selectedTrack{idx, tracks[idx]}
+	return probe, nil
 }
 
 // Channel count alone is ambiguous (e.g. 3.0 vs 2.1). Use the layout
@@ -284,7 +307,42 @@ func muteFilter(windows []span) string {
 	return filter.String()
 }
 
-func (p pipeline) render(ctx context.Context, src, dst string, track int, windows []span) error {
+func (movie movieInfo) muxOptions(dst string) []string {
+	switch strings.ToLower(filepath.Ext(dst)) {
+	case ".mp4", ".m4v", ".mov", ".3gp", ".3g2", ".m4a", ".m4b":
+	default:
+		return nil
+	}
+
+	var args []string
+	if len(movie.Chapters) > 0 {
+		// FFmpeg's automatic movie clock can overflow a signed 32-bit
+		// chapter duration. This clock does not change audio or video rates.
+		args = append(args, "-movie_timescale", "1000")
+	}
+	subtitle := 0
+	for _, stream := range movie.Streams {
+		switch stream.Type {
+		case "data":
+			// -map_chapters regenerates QuickTime chapter tracks. Mapping
+			// the raw text stream too creates a bogus extra data track.
+			if len(movie.Chapters) > 0 && stream.Codec == "bin_data" && stream.Tag == "text" {
+				args = append(args, "-map", "-0:"+strconv.Itoa(stream.Index))
+			}
+		case "subtitle":
+			if stream.Codec == "mov_text" {
+				// A two-byte tx3g sample is just a zero-length text field.
+				// Let the MOV muxer regenerate these gap markers from cue
+				// durations, avoiding duplicate DTS without relaxing -xerror.
+				args = append(args, "-bsf:s:"+strconv.Itoa(subtitle), "noise=drop='eq(size,2)'")
+			}
+			subtitle++
+		}
+	}
+	return args
+}
+
+func (p pipeline) render(ctx context.Context, src, dst string, movie movieInfo, windows []span) error {
 	dir, err := os.MkdirTemp(filepath.Dir(dst), ".cleanr-")
 	if err != nil {
 		return err
@@ -301,10 +359,12 @@ func (p pipeline) render(ctx context.Context, src, dst string, track int, window
 		if err = os.WriteFile(script, []byte(muteFilter(windows)), 0600); err != nil {
 			return err
 		}
-		spec := ":a:" + strconv.Itoa(track)
-		cmd := exec.CommandContext(ctx, p.ffmpeg, "-nostdin", "-v", "error", "-xerror", "-i", src,
-			"-map", "0", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy", "-/filter"+spec, script,
+		spec := ":a:" + strconv.Itoa(movie.index)
+		args := []string{"-nostdin", "-v", "error", "-xerror", "-i", src, "-map", "0"}
+		args = append(args, movie.muxOptions(dst)...)
+		args = append(args, "-map_metadata", "0", "-map_chapters", "0", "-c", "copy", "-/filter"+spec, script,
 			"-c"+spec, "aac", "-b"+spec, "320k", tmp)
+		cmd := exec.CommandContext(ctx, p.ffmpeg, args...)
 		cmd.Stderr = os.Stderr
 		if err = cmd.Run(); err != nil {
 			return fmt.Errorf("render: %w", err)

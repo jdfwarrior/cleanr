@@ -99,6 +99,101 @@ func ff(t *testing.T, args ...string) []byte {
 	return out
 }
 
+func TestMP4SubtitleAndChapterTiming(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
+		}
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "timing.mp4")
+	dst, _ := destination(src)
+	sub := filepath.Join(dir, "test.srt")
+	meta := filepath.Join(dir, "chapters.txt")
+	if err := os.WriteFile(sub, []byte("1\n00:00:00,300 --> 00:00:01,400\nFirst\n\n2\n00:00:02,100 --> 00:00:02,700\nSecond\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Use a long chapter clock without generating 97 minutes of video.
+	if err := os.WriteFile(meta, []byte(`;FFMETADATA1
+[CHAPTER]
+TIMEBASE=1/1000
+START=0
+END=5513091
+title=Scene 01
+[CHAPTER]
+TIMEBASE=1/1000
+START=5513091
+END=5852388
+title=Scene 02
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ff(t, "-f", "lavfi", "-i", "color=s=96x64:d=3", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=3",
+		"-i", sub, "-f", "ffmetadata", "-i", meta, "-map", "0:v", "-map", "1:a", "-map", "2:s",
+		"-map_chapters", "3", "-movie_timescale", "1000", "-video_track_timescale", "90000",
+		"-c:v", "mpeg4", "-c:a", "aac", "-c:s", "mov_text", src)
+
+	// Set the first empty subtitle's duration to zero in the MP4 sample
+	// table. Both it and the first real caption now have DTS zero.
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := binary.BigEndian.AppendUint32([]byte{0, 0, 0, 1}, 300000)
+	pos := bytes.Index(data, marker)
+	if pos < 12 || string(data[pos-12:pos-8]) != "stts" {
+		t.Fatal("missing initial 300 ms subtitle gap")
+	}
+	binary.BigEndian.PutUint32(data[pos+4:], 0)
+	if err := os.WriteFile(src, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	p := pipeline{ffmpeg: "ffmpeg", ffprobe: "ffprobe"}
+	movie, err := p.probe(ctx, src, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.render(ctx, src, dst, movie, []span{{500, 750}}); err != nil {
+		t.Fatal(err)
+	}
+	cues := func(path string) []byte { return ff(t, "-i", path, "-map", "0:s", "-f", "srt", "-") }
+	if got := cues(dst); !bytes.Equal(got, cues(src)) || !bytes.Contains(got, []byte("Second")) {
+		t.Fatalf("subtitle cues changed: %s", got)
+	}
+	metadata := func(path string) string {
+		out, err := exec.Command("ffprobe", "-v", "error", "-of", "compact", "-show_entries",
+			"stream=codec_tag_string:chapter=start_time,end_time:chapter_tags=title", path).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	if got := metadata(dst); got != metadata(src) || !strings.Contains(got, "end_time=5513.091000") {
+		t.Fatalf("chapter times or tracks changed: %s", got)
+	}
+}
+
+func TestMuxOptionsScope(t *testing.T) {
+	movie := movieInfo{Streams: []mediaStream{
+		{Type: "subtitle", Codec: "dvd_subtitle"},
+		{Type: "subtitle", Codec: "mov_text"},
+		{Index: 2, Type: "data", Codec: "bin_data", Tag: "text"},
+		{Index: 3, Type: "data", Codec: "bin_data", Tag: "gpmd"},
+	}}
+	if got := movie.muxOptions("test.mkv"); len(got) != 0 {
+		t.Fatal(got)
+	}
+	if got := movie.muxOptions("test.MP4"); len(got) != 2 || got[0] != "-bsf:s:1" {
+		t.Fatal(got)
+	}
+	movie.Chapters = []struct{}{{}}
+	if got := strings.Join(movie.muxOptions("test.mov"), " "); !strings.Contains(got, "-map -0:2") || strings.Contains(got, "-0:3") {
+		t.Fatal(got)
+	}
+}
+
 func TestMovie(t *testing.T) {
 	for _, tool := range []string{"ffprobe", "ffmpeg"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -130,8 +225,8 @@ printf '1050\t1450\tHell!\n'
 		t.Fatal(err)
 	}
 	p := pipeline{"ffmpeg", "ffprobe", helper, filepath.Join(dir, "pcm")}
-	track, err := p.probe(ctx, src, -1)
-	idx := track.index
+	movie, err := p.probe(ctx, src, -1)
+	idx := movie.index
 	if err != nil || idx != 1 {
 		t.Fatal(idx, err)
 	}
@@ -150,7 +245,7 @@ printf '1050\t1450\tHell!\n'
 	for i := 0; i < 130; i++ {
 		windows = append(windows, span{int64(5000 + 100*i), int64(5050 + 100*i)})
 	}
-	if err = p.render(ctx, src, dst, idx, windows); err != nil {
+	if err = p.render(ctx, src, dst, movie, windows); err != nil {
 		t.Fatal(err)
 	}
 	for _, stream := range []string{"0:v", "0:a:0", "0:s"} {
@@ -164,11 +259,11 @@ printf '1050\t1450\tHell!\n'
 	checkSound(t, cleaned, 700, true)
 	checkSound(t, cleaned, 1150, false)
 	checkSound(t, cleaned, 1800, true)
-	if err = p.render(ctx, src, dst, 1, nil); !errors.Is(err, os.ErrExist) {
+	if err = p.render(ctx, src, dst, movie, nil); !errors.Is(err, os.ErrExist) {
 		t.Fatal("overwrote existing movie", err)
 	}
 	untouched := filepath.Join(dir, "unmodified.mp4")
-	if err = p.render(ctx, src, untouched, 1, nil); err != nil {
+	if err = p.render(ctx, src, untouched, movie, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{src, untouched} {
@@ -255,7 +350,7 @@ esac
 		t.Fatal(err)
 	}
 	p := pipeline{"ffmpeg", "ffprobe", helper, filepath.Join(dir, "pcm")}
-	track, err := p.probe(ctx, src, -1)
+	movie, err := p.probe(ctx, src, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +373,7 @@ esac
 		t.Fatal(err)
 	}
 	list["stay"] = [][]string{{"stay", "calm"}}
-	got, err := p.analyze(ctx, src, track, list, 50, true)
+	got, err := p.analyze(ctx, src, movie.selectedTrack, list, 50, true)
 	want := []span{{40, 300}, {1150, 1550}, {3950, 4250}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatal(got, err)
@@ -298,7 +393,7 @@ esac
 		checkSound(t, pcm, 100, i != 1)
 	}
 	p.model = filepath.Join(dir, "single")
-	got, err = p.analyze(ctx, src, track, list, 50, false)
+	got, err = p.analyze(ctx, src, movie.selectedTrack, list, 50, false)
 	if err != nil || !reflect.DeepEqual(got, []span{{50, 300}}) {
 		t.Fatal(got, err)
 	}
