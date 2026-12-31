@@ -49,6 +49,8 @@ cleanr --words my-words.txt "/Movies/Example (2025).mp4"
 
 Matching uses whole words, ignores case, and treats hyphens as separators. Most apostrophes are ignored, with “he’ll” kept distinct from “hell.” Include spelling variants explicitly. A phrase can span gaps of up to one second between words. Lines can include comments beginning with `#`.
 
+If the model hits its token limit, repeats itself until decoding stops, or returns text without word timings, Cleanr retries the affected audio in shorter overlapping sections. If it still can't get a complete transcript, it stops with the timestamp and leaves the source untouched.
+
 ### Thorough mode
 
 By default, Cleanr scans the full mix once. With `--thorough`, it also listens to the front-center channel on tracks such as 5.1 and 7.1, where dialogue may be clearer. It skips that pass on stereo, mono, and tracks without a known front-center channel. The final pass scans the full mix with a shorter first window and two seconds of overlap between windows so dialogue near a cut gets different context.

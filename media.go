@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 type pipeline struct{ ffmpeg, ffprobe, recognize, model string }
@@ -184,7 +185,7 @@ func (p pipeline) scan(ctx context.Context, src string, track int, pass scanPass
 		// Stay below the engine's 35-second internal split threshold.
 		step = 30000
 	}
-	words, scanErr := chunks(stream, step, 2000, pass == shifted, func(audio []byte) ([]word, error) {
+	words, scanErr := chunks(stream, step, 2000, pass == shifted, 0, func(audio []byte) ([]word, error) {
 		return p.infer(ctx, audio)
 	})
 	if scanErr != nil {
@@ -202,9 +203,12 @@ func (p pipeline) scan(ctx context.Context, src string, track int, pass scanPass
 
 const bytesPerMS = 16000 * 4 / 1000
 
+var errIncomplete = errors.New("incomplete transcript (token limit, repetition or missing word times)")
+
 // The engine splits long input internally. Bound memory for full-length movies
 // and give adjacent windows context around each cut. Split ownership at the midpoint.
-func chunks(r io.Reader, step, overlap int, shift bool, infer func([]byte) ([]word, error)) ([]word, error) {
+// base is for diagnostics only. Returned times are relative to r.
+func chunks(r io.Reader, step, overlap int, shift bool, base int64, infer func([]byte) ([]word, error)) ([]word, error) {
 	reader := bufio.NewReader(r)
 	buf := make([]byte, (step+overlap)*bytesPerMS)
 	var words []word
@@ -235,8 +239,21 @@ func chunks(r io.Reader, step, overlap int, shift bool, infer func([]byte) ([]wo
 			final = false
 		}
 		batch, err := infer(buf[:limit])
-		if err != nil {
-			return nil, fmt.Errorf("transcribe at %s: %w", timestamp(offset), err)
+		if errors.Is(err, errIncomplete) && limit > 4000*bytesPerMS {
+			// Discard partial results. Retry just this buffer in <=15s
+			// windows, then halve stubborn sections down to about 4s.
+			const retryOverlap = 1000
+			ms := (limit + bytesPerMS - 1) / bytesPerMS
+			retryStep := min(14000, (ms-retryOverlap+1)/2)
+			fmt.Fprintf(os.Stderr, "Incomplete transcript at %s. Retrying in shorter sections…\n", timestamp(base+offset))
+			batch, err = chunks(bytes.NewReader(buf[:limit]), retryStep, retryOverlap, false, base+offset, infer)
+			if err != nil {
+				return nil, err
+			}
+		} else if err != nil {
+			return nil, fmt.Errorf("transcribe at %s: %w", timestamp(base+offset), err)
+		} else {
+			fmt.Fprintf(os.Stderr, "Analyzed through %s\n", timestamp(base+offset+int64(limit/bytesPerMS)))
 		}
 		for _, w := range batch {
 			midpoint := (w.start + w.end) / 2
@@ -247,7 +264,6 @@ func chunks(r io.Reader, step, overlap int, shift bool, infer func([]byte) ([]wo
 			w.end += offset
 			words = append(words, w)
 		}
-		fmt.Fprintf(os.Stderr, "Analyzed through %s\n", timestamp(offset+int64(limit/bytesPerMS)))
 		if final {
 			break
 		}
@@ -257,16 +273,48 @@ func chunks(r io.Reader, step, overlap int, shift bool, infer func([]byte) ([]wo
 	return words, nil
 }
 
-func (p pipeline) infer(ctx context.Context, audio []byte) ([]word, error) {
-	cmd := exec.CommandContext(ctx, p.recognize, p.model)
+func (p pipeline) runRecognizer(ctx context.Context, audio []byte, cpu bool) ([]byte, error) {
+	args := []string{p.model}
+	if cpu {
+		args = append(args, "--cpu")
+	}
+	cmd := exec.CommandContext(ctx, p.recognize, args...)
 	cmd.Stdin = bytes.NewReader(audio)
-	// Avoid repeating native initialization logs for every shifted window.
 	data, err := cmd.Output()
-	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
-			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exit.Stderr)))
+	if err == nil {
+		return data, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return nil, err
+	}
+	if exit.ExitCode() == 3 { // native/recognize.cpp
+		return nil, errIncomplete
+	}
+	if status, ok := exit.Sys().(syscall.WaitStatus); ok && !cpu && status.Signal() == syscall.SIGABRT {
+		fmt.Fprintln(os.Stderr, "Recognizer aborted. Retrying this section on CPU…")
+		return p.runRecognizer(ctx, audio, true)
+	}
+	// Omit Metal initialization logs and backtraces from the CLI error.
+	var detail string
+	for line := range strings.SplitSeq(strings.TrimSpace(string(exit.Stderr)), "\n") {
+		detail = line
+		if strings.HasPrefix(line, "transcribe.cpp:") || strings.Contains(line, "GGML_ASSERT") {
+			break
 		}
+	}
+	if detail != "" {
+		return nil, fmt.Errorf("%w: %.300s", err, detail)
+	}
+	return nil, err
+}
+
+func (p pipeline) infer(ctx context.Context, audio []byte) ([]word, error) {
+	data, err := p.runRecognizer(ctx, audio, false)
+	if err != nil {
 		return nil, err
 	}
 	var words []word

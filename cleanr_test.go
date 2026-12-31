@@ -58,7 +58,7 @@ func TestMatch(t *testing.T) {
 
 func TestChunks(t *testing.T) {
 	calls := 0
-	got, err := chunks(bytes.NewReader(make([]byte, 220*bytesPerMS)), 100, 20, false, func(audio []byte) ([]word, error) {
+	got, err := chunks(bytes.NewReader(make([]byte, 220*bytesPerMS)), 100, 20, false, 0, func(audio []byte) ([]word, error) {
 		calls++
 		if len(audio) != 120*bytesPerMS {
 			t.Fatal(len(audio))
@@ -69,8 +69,75 @@ func TestChunks(t *testing.T) {
 		t.Fatal(got, calls, err)
 	}
 	failure := errors.New("failed")
-	_, err = chunks(bytes.NewReader(make([]byte, 150*bytesPerMS)), 100, 20, false, func([]byte) ([]word, error) { return nil, failure })
+	_, err = chunks(bytes.NewReader(make([]byte, 150*bytesPerMS)), 100, 20, false, 0, func([]byte) ([]word, error) { return nil, failure })
 	if !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+}
+
+func TestRetryIncompleteChunk(t *testing.T) {
+	input := make([]byte, 57000*bytesPerMS)
+	for ms := 0; ms < 57000; ms++ {
+		binary.LittleEndian.PutUint32(input[ms*bytesPerMS:], uint32(ms))
+	}
+	var starts []int64
+	got, err := chunks(bytes.NewReader(input), 28000, 1000, false, 0, func(audio []byte) ([]word, error) {
+		start := int64(binary.LittleEndian.Uint32(audio))
+		starts = append(starts, start)
+		length := int64(len(audio) / bytesPerMS)
+		if start == 28000 && length > 15000 {
+			return []word{{span{800, 900}, "partial"}}, errIncomplete
+		}
+		var result []word
+		for _, pos := range []int64{100, 28500, 42500, 56900} {
+			if local := pos - start; local >= 0 && local < length {
+				result = append(result, word{span{local - 1, local + 1}, "test"})
+			}
+		}
+		return result, nil
+	})
+	want := []word{{span{99, 101}, "test"}, {span{28499, 28501}, "test"},
+		{span{42499, 42501}, "test"}, {span{56899, 56901}, "test"}}
+	if err != nil || !reflect.DeepEqual(starts, []int64{0, 28000, 28000, 42000}) || !reflect.DeepEqual(got, want) {
+		t.Fatal(got, starts, err)
+	}
+}
+
+func TestRetryLimit(t *testing.T) {
+	var lengths []int
+	input := make([]byte, 29000*bytesPerMS)
+	got, err := chunks(bytes.NewReader(input), 28000, 1000, false, 1440000, func(audio []byte) ([]word, error) {
+		lengths = append(lengths, len(audio)/bytesPerMS)
+		if len(lengths) == 2 {
+			return []word{{span{100, 200}, "earlier"}}, nil
+		}
+		return nil, errIncomplete
+	})
+	if got != nil || !errors.Is(err, errIncomplete) || !strings.Contains(err.Error(), "00:24:14.000") ||
+		!reflect.DeepEqual(lengths, []int{29000, 15000, 15000, 8000, 4500, 2750}) {
+		t.Fatal(got, lengths, err)
+	}
+}
+
+func TestRecognizerErrors(t *testing.T) {
+	p := pipeline{recognize: filepath.Join(t.TempDir(), "recognize")}
+	script := `#!/bin/sh
+cat >/dev/null
+echo "initialization noise" >&2
+echo "transcribe.cpp: recognition failed" >&2
+printf '1\\t2\\tpartial\\n'
+exit "$1"
+`
+	if err := os.WriteFile(p.recognize, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	p.model = "3"
+	if got, err := p.infer(t.Context(), make([]byte, bytesPerMS*100)); got != nil || !errors.Is(err, errIncomplete) {
+		t.Fatal(got, err)
+	}
+	p.model = "1"
+	_, err := p.infer(t.Context(), make([]byte, bytesPerMS*100))
+	if err == nil || err.Error() != "exit status 1: transcribe.cpp: recognition failed" {
 		t.Fatal(err)
 	}
 }
@@ -299,7 +366,7 @@ func TestShiftedChunks(t *testing.T) {
 		input[i] = byte(i / bytesPerMS)
 	}
 	var starts, lengths []int
-	got, err := chunks(bytes.NewReader(input), 100, 20, true, func(audio []byte) ([]word, error) {
+	got, err := chunks(bytes.NewReader(input), 100, 20, true, 0, func(audio []byte) ([]word, error) {
 		start := int(audio[0])
 		starts = append(starts, start)
 		lengths = append(lengths, len(audio)/bytesPerMS)
